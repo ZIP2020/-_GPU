@@ -1,22 +1,19 @@
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 #include <mpi.h>
+#ifdef __linux__
+#include <sched.h>
+#include <cstdio>
+#endif
 #include <omp.h>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
+#include <utility>
 
 // Индекс i соответствует x, j — y.
 using Grid = std::vector<std::vector<double>>;
@@ -26,8 +23,10 @@ double communication_seconds = 0.0;
 double apply_seconds = 0.0;
 double dot_seconds = 0.0;
 double restart_seconds = 0.0;
-double step_update_seconds = 0.0;
+double update_seconds = 0.0;
 double direction_seconds = 0.0;
+double alloc_seconds = 0.0, coeff_seconds = 0.0, wait_seconds = 0.0;
+double check_seconds = 0.0, residual_seconds = 0.0;
 
 struct Block { int i0, i1, j0, j1; };
 struct Border {
@@ -61,13 +60,13 @@ std::vector<Block> partition(int M, int N, int P, int& px, int& py) {
 }
 
 // Суммируем только собственные узлы, без добавленных строк соседей.
-double dot(const Field& u, const Field& v, double area) {
+double dot(const Field& u, const Field& v, double area, int threads) {
     const double compute_start = MPI_Wtime();
     double local = 0, total = 0;
     for (std::size_t b = 0; b < u.size(); ++b) {
         const int nx = static_cast<int>(u[b].size()) - 2;
         const int ny = static_cast<int>(u[b][0].size()) - 2;
-        #pragma omp parallel for reduction(+:local)
+        #pragma omp parallel for collapse(2) num_threads(threads) schedule(static) reduction(+:local)
         for (int i = 1; i <= nx; ++i)
             for (int j = 1; j <= ny; ++j)
                 local += u[b][i][j] * v[b][i][j];
@@ -108,7 +107,9 @@ void exchange(Field& v, std::vector<Border>& border,
         MPI_Isend(e.down_send.data(), nx, MPI_DOUBLE, down, 2, MPI_COMM_WORLD, q+6);
         MPI_Isend(e.up_send.data(),   nx, MPI_DOUBLE, up,   3, MPI_COMM_WORLD, q+7);
     }
+    const double wait_start = MPI_Wtime();
     MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    wait_seconds += MPI_Wtime() - wait_start;
     communication_seconds += MPI_Wtime() - communication_start;
     for (std::size_t a = 0; a < v.size(); ++a) {
         const int nx = static_cast<int>(v[a].size()) - 2;
@@ -122,13 +123,13 @@ void exchange(Field& v, std::vector<Border>& border,
 
 void apply_A(Field& v, Field& Av, const Field& d, double cx, double cy,
              std::vector<Border>& border, const std::vector<Block>& blocks,
-             int px, int rank, int P) {
+             int px, int rank, int P, int threads) {
     exchange(v, border, blocks, px, rank, P);
     const double start = MPI_Wtime();
     for (std::size_t b = 0; b < v.size(); ++b) {
         const int nx = static_cast<int>(v[b].size()) - 2;
         const int ny = static_cast<int>(v[b][0].size()) - 2;
-        #pragma omp parallel for
+        #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
         for (int i = 1; i <= nx; ++i)
             for (int j = 1; j <= ny; ++j)
                 Av[b][i][j] = d[b][i][j] * v[b][i][j]
@@ -139,11 +140,11 @@ void apply_A(Field& v, Field& Av, const Field& d, double cx, double cy,
 }
 
 Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
-             int px, int steps) {
+             int px, int threads, int steps) {
     apply_seconds = 0.0;
     dot_seconds = 0.0;
     restart_seconds = 0.0;
-    step_update_seconds = 0.0;
+    update_seconds = 0.0;
     direction_seconds = 0.0;
     const double initialization_start = MPI_Wtime();
     const int unknowns = (M - 1) * (N - 1);
@@ -151,6 +152,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
     const double area = hx * hy;
     const double cx = 1 / (hx*hx), cy = 1 / (hy*hy);
     const double h = std::max(hx, hy), epsilon = h*h;
+    const double alloc_start = MPI_Wtime();
     Field w;
     std::vector<Border> border;
     for (int b = rank; b < static_cast<int>(blocks.size()); b += P) {
@@ -162,12 +164,13 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
     }
     Field d = w, B = w, r = w, z = w, p = w, Ap = w;
 
-    // Коэффициенты вычисляются только для собственных узлов.
+    const double coeff_start = MPI_Wtime();
+    alloc_seconds = coeff_start - alloc_start;
     for (std::size_t a = 0; a < w.size(); ++a) {
         const Block& block = blocks[rank + static_cast<int>(a)*P];
         const int nx = block.i1 - block.i0 + 1;
         const int ny = block.j1 - block.j0 + 1;
-        #pragma omp parallel for
+        #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
         for (int i = 1; i <= nx; ++i) {
             for (int j = 1; j <= ny; ++j) {
                 const int gi = block.i0 + i - 1, gj = block.j0 + j - 1;
@@ -187,6 +190,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
         }
     }
 
+    coeff_seconds = MPI_Wtime() - coeff_start;
     const double initialization_local = MPI_Wtime() - initialization_start;
     double initialization_seconds = 0.0;
     MPI_Allreduce(&initialization_local, &initialization_seconds, 1,
@@ -199,12 +203,12 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
     bool restart = true;
     for (int k = 1; k <= unknowns; ++k) {
         if (restart) {
-            apply_A(w, Ap, d, cx, cy, border, blocks, px, rank, P);
+            apply_A(w, Ap, d, cx, cy, border, blocks, px, rank, P, threads);
             const double restart_start = MPI_Wtime();
             for (std::size_t b = 0; b < w.size(); ++b) {
                 const int nx = static_cast<int>(w[b].size()) - 2;
                 const int ny = static_cast<int>(w[b][0].size()) - 2;
-                #pragma omp parallel for
+                #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
                 for (int i = 1; i <= nx; ++i)
                     for (int j = 1; j <= ny; ++j) {
                         r[b][i][j] = B[b][i][j] - Ap[b][i][j];
@@ -213,11 +217,11 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
                     }
             }
             restart_seconds += MPI_Wtime() - restart_start;
-            rho = dot(z, r, area);
+            rho = dot(z, r, area, threads);
             restart = false;
         }
-        apply_A(p, Ap, d, cx, cy, border, blocks, px, rank, P);
-        const double denominator = dot(Ap, p, area);
+        apply_A(p, Ap, d, cx, cy, border, blocks, px, rank, P, threads);
+        const double denominator = dot(Ap, p, area, threads);
         if (!(denominator > 0) || !(rho > 0))
             throw std::runtime_error("PCG: invalid search direction");
         const double alpha = rho / denominator;
@@ -227,7 +231,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
         for (std::size_t b = 0; b < w.size(); ++b) {
             const int nx = static_cast<int>(w[b].size()) - 2;
             const int ny = static_cast<int>(w[b][0].size()) - 2;
-            #pragma omp parallel for reduction(+:local_step_squared,local_energy_change)
+            #pragma omp parallel for collapse(2) num_threads(threads) schedule(static) reduction(+:local_step_squared,local_energy_change)
             for (int i = 1; i <= nx; ++i)
                 for (int j = 1; j <= ny; ++j) {
                     const double step = alpha * p[b][i][j];
@@ -235,7 +239,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
                     local_energy_change += step * (0.5 * alpha * Ap[b][i][j] - r[b][i][j]);
                 }
         }
-        step_update_seconds += MPI_Wtime() - step_start;
+        check_seconds += MPI_Wtime() - step_start;
         local[0] = local_step_squared;
         local[1] = local_energy_change;
         const double communication_start = MPI_Wtime();
@@ -250,7 +254,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
         for (std::size_t b = 0; b < w.size(); ++b) {
             const int nx = static_cast<int>(w[b].size()) - 2;
             const int ny = static_cast<int>(w[b][0].size()) - 2;
-            #pragma omp parallel for
+            #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
             for (int i = 1; i <= nx; ++i)
                 for (int j = 1; j <= ny; ++j) {
                     w[b][i][j] += alpha * p[b][i][j];
@@ -258,19 +262,21 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
                     z[b][i][j] = r[b][i][j] / d[b][i][j];
                 }
         }
-        step_update_seconds += MPI_Wtime() - step_start;
+        update_seconds += MPI_Wtime() - step_start;
         bool converged = std::sqrt(area * total[0]) < delta;
         if (!converged && k == unknowns) {
-            apply_A(w, Ap, d, cx, cy, border, blocks, px, rank, P);
+            apply_A(w, Ap, d, cx, cy, border, blocks, px, rank, P, threads);
+            const double residual_start = MPI_Wtime();
             for (std::size_t b = 0; b < r.size(); ++b) {
                 const int nx = static_cast<int>(r[b].size()) - 2;
                 const int ny = static_cast<int>(r[b][0].size()) - 2;
-                #pragma omp parallel for
+                #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
                 for (int i = 1; i <= nx; ++i)
                     for (int j = 1; j <= ny; ++j)
                         r[b][i][j] = B[b][i][j] - Ap[b][i][j];
             }
-            converged = std::sqrt(dot(r, r, area)) < delta;
+            residual_seconds += MPI_Wtime() - residual_start;
+            converged = std::sqrt(dot(r, r, area, threads)) < delta;
         }
         if (steps > 0 && converged && k - restarts < steps)
             throw std::runtime_error("Converged before benchmark_steps; use fewer steps");
@@ -283,13 +289,13 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks,
             communication_seconds += MPI_Wtime() - communication_start;
             return {std::move(w), k, restarts, initialization_seconds, solve_seconds};
         }
-        const double rho_new = dot(z, r, area);
+        const double rho_new = dot(z, r, area, threads);
         const double beta = rho_new / rho;
         const double direction_start = MPI_Wtime();
         for (std::size_t b = 0; b < p.size(); ++b) {
             const int nx = static_cast<int>(p[b].size()) - 2;
             const int ny = static_cast<int>(p[b][0].size()) - 2;
-            #pragma omp parallel for
+            #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
             for (int i = 1; i <= nx; ++i)
                 for (int j = 1; j <= ny; ++j)
                     p[b][i][j] = z[b][i][j] + beta * p[b][i][j];
@@ -332,9 +338,8 @@ std::string save_solution(const Result& result, int M, int N, int rank, int P,
     const std::string filename = "solution_hybrid_" + std::to_string(M) + "x"
         + std::to_string(N) + "_p" + std::to_string(P) + "_t"
         + std::to_string(threads) + ".csv";
-    const std::string temporary = filename + ".part";
-    std::ofstream file(temporary);
-    if (!file) throw std::runtime_error("Cannot open output file: " + temporary);
+    std::ofstream file(filename);
+    if (!file) throw std::runtime_error("Cannot open output file: " + filename);
     file << "x,y,u,in_domain\n" << std::setprecision(17);
     for (int j = 0; j <= N; ++j)
         for (int i = 0; i <= M; ++i) {
@@ -344,13 +349,7 @@ std::string save_solution(const Result& result, int M, int N, int rank, int P,
             file << x << ',' << y << ',' << value << ',' << (x <= 0 || y <= 0) << '\n';
         }
     file.close();
-    if (!file) throw std::runtime_error("Cannot write output file: " + temporary);
-#ifdef _WIN32
-    if (!MoveFileExA(temporary.c_str(), filename.c_str(), MOVEFILE_REPLACE_EXISTING))
-#else
-    if (std::rename(temporary.c_str(), filename.c_str()) != 0)
-#endif
-        throw std::runtime_error("Cannot rename output file: " + temporary);
+    if (!file) throw std::runtime_error("Cannot write output file: " + filename);
     return filename;
 }
 
@@ -383,27 +382,27 @@ int main(int argc, char** argv) {
         if (P > (M - 1)*(N - 1))
             throw std::invalid_argument("Need processes <= number of unknowns");
         omp_set_dynamic(0);
-        omp_set_num_threads(threads);
         int actual_threads = 0;
-        #pragma omp parallel
+        #pragma omp parallel num_threads(threads)
         {
             #pragma omp single
             actual_threads = omp_get_num_threads();
         }
         if (actual_threads != threads)
-            throw std::runtime_error("OpenMP could not start the requested number of threads");
+            throw std::runtime_error("OpenMP threads: " + std::to_string(actual_threads)
+                                     + ", expected " + std::to_string(threads));
+#ifdef __linux__
+        std::printf("rank=%d cpu=%d\n", rank, sched_getcpu());
+#endif
         const double program_start = MPI_Wtime();
         const double partition_start = MPI_Wtime();
         int px = 1, py = 1;
         const std::vector<Block> blocks = partition(M, N, P, px, py);
         const double partition_local = MPI_Wtime() - partition_start;
-        Result result = solve(M, N, rank, P, blocks, px, steps);
-        if (rank == 0 && save_csv)
-            std::cout << "iterations=" << result.iterations << " restarts=" << result.restarts
-                      << " solve_seconds=" << std::setprecision(10) << result.solve_seconds << std::endl;
+        Result result = solve(M, N, rank, P, blocks, px, threads, steps);
         const double finish_start = MPI_Wtime();
         const double norm_start = MPI_Wtime();
-        const double norm = std::sqrt(dot(result.w, result.w, 4.0/M/N));
+        const double norm = std::sqrt(dot(result.w, result.w, 4.0/M/N, threads));
         const double local_norm_time = MPI_Wtime() - norm_start;
         double norm_time;
         MPI_Allreduce(&local_norm_time, &norm_time, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -418,7 +417,7 @@ int main(int argc, char** argv) {
         double partition_seconds = 0.0, finish_seconds = 0.0;
         double total_seconds = 0.0, max_communication_seconds = 0.0;
         double max_apply_seconds = 0.0, max_dot_seconds = 0.0;
-        double max_restart_seconds = 0.0, max_step_update_seconds = 0.0;
+        double max_restart_seconds = 0.0, max_update_seconds = 0.0;
         double max_direction_seconds = 0.0;
         MPI_Allreduce(&partition_local, &partition_seconds, 1, MPI_DOUBLE,
                       MPI_MAX, MPI_COMM_WORLD);
@@ -434,15 +433,18 @@ int main(int argc, char** argv) {
                       MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&restart_seconds, &max_restart_seconds, 1, MPI_DOUBLE,
                       MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&step_update_seconds, &max_step_update_seconds, 1,
+        MPI_Allreduce(&update_seconds, &max_update_seconds, 1,
                       MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&direction_seconds, &max_direction_seconds, 1,
                       MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        const double local_times[] = {alloc_seconds, coeff_seconds, wait_seconds, check_seconds, residual_seconds};
+        double max_times[5];
+        MPI_Reduce(local_times, max_times, 5, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
         if (rank == 0) {
             std::cout << "M N processes threads iterations restarts time_partition "
                          "time_init time_solve time_finish time_total time_mpi "
-                         "time_apply time_dot time_restart time_step_update "
-                         "time_direction\n"
+                         "time_apply time_dot time_restart time_update "
+                         "time_direction time_alloc time_coeff time_wait time_check time_residual\n"
                       << M << ' ' << N << ' ' << P << ' ' << threads << ' '
                       << result.iterations << ' ' << result.restarts << ' '
                       << std::setprecision(10) << partition_seconds << ' '
@@ -450,8 +452,10 @@ int main(int argc, char** argv) {
                       << result.solve_seconds << ' ' << finish_seconds << ' '
                       << total_seconds << ' ' << max_communication_seconds << ' '
                       << max_apply_seconds << ' ' << max_dot_seconds << ' '
-                      << max_restart_seconds << ' ' << max_step_update_seconds << ' '
-                      << max_direction_seconds << '\n';
+                      << max_restart_seconds << ' ' << max_update_seconds << ' '
+                      << max_direction_seconds;
+            for (double t : max_times) std::cout << ' ' << t;
+            std::cout << '\n';
             if (save_csv)
                 std::cout << "Saved: " << filename << '\n';
             else

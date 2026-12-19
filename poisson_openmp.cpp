@@ -1,6 +1,3 @@
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,6 +9,9 @@
 #include <string>
 #include <vector>
 #include <utility>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Индекс i соответствует x, j — y.
 using Grid = std::vector<std::vector<double>>;
@@ -21,6 +21,7 @@ double dot_seconds = 0.0;
 double restart_seconds = 0.0;
 double step_update_seconds = 0.0;
 double direction_seconds = 0.0;
+double alloc_seconds = 0.0, coeff_seconds = 0.0, copy_seconds = 0.0;
 
 struct Block { int i0, i1, j0, j1; };
 struct Result {
@@ -96,17 +97,6 @@ Result solve(int M, int N, int P, int steps) {
     const int unknowns = (M - 1) * (N - 1);
     if (P < 1 || P > unknowns)
         throw std::invalid_argument("Need 1 <= threads <= number of unknowns");
-#ifdef _OPENMP
-    omp_set_dynamic(0);
-    int actual_threads = 0;
-    #pragma omp parallel num_threads(P)
-    {
-        #pragma omp single
-        { actual_threads = omp_get_num_threads(); }
-    }
-    if (actual_threads != P)
-        throw std::runtime_error("OpenMP could not create the requested thread count");
-#endif
     const double hx = 2.0 / M, hy = 2.0 / N;
     const double area = hx * hy;
     const double cx = 1 / (hx*hx), cy = 1 / (hy*hy);
@@ -114,10 +104,13 @@ Result solve(int M, int N, int P, int steps) {
     const double epsilon = h * h;
     const auto blocks = partition(M, N, P);
     const int count = static_cast<int>(blocks.size());
+    const auto alloc_start = std::chrono::steady_clock::now();
     Grid w(M + 1, std::vector<double>(N + 1, 0.0));
     Grid d = w, B = w, r = w, z = w, p = w, Ap = w;
 
-    // Средние по ячейкам и перенос известных внешних значений в B.
+    const auto coeff_start = std::chrono::steady_clock::now();
+    alloc_seconds = std::chrono::duration<double>(coeff_start - alloc_start).count();
+    #pragma omp parallel for num_threads(P) schedule(static)
     for (int i = 1; i < M; ++i) {
         for (int j = 1; j < N; ++j) {
             const double x = (2.0 * i - M) / M;
@@ -139,6 +132,7 @@ Result solve(int M, int N, int P, int steps) {
 
     // Сопряжённые градиенты с диагональным предобусловливанием.
     const auto start = std::chrono::steady_clock::now();
+    coeff_seconds = std::chrono::duration<double>(start - coeff_start).count();
     const double initialization_seconds = std::chrono::duration<double>(
         start - initialization_start).count();
     double rho = 0;
@@ -165,7 +159,9 @@ Result solve(int M, int N, int P, int steps) {
 
         apply_A(p, Ap, d, cx, cy, blocks, P);
         const double alpha = rho / dot(Ap, p, area, blocks, P);
+        const auto copy_start = std::chrono::steady_clock::now();
         const Grid old_w = w;
+        copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_start).count();
         double step_squared = 0, energy_change = 0;
         const auto step_start = std::chrono::steady_clock::now();
         #pragma omp parallel for num_threads(P) schedule(static, 1) reduction(+:step_squared,energy_change)
@@ -276,6 +272,17 @@ int main(int argc, char** argv) {
 #ifndef _OPENMP
         if (P != 1)
             throw std::invalid_argument("Sequential executable requires threads=1");
+#else
+        omp_set_dynamic(0);
+        int actual_threads = 0;
+        #pragma omp parallel num_threads(P)
+        {
+            #pragma omp single
+            actual_threads = omp_get_num_threads();
+        }
+        if (actual_threads != P)
+            throw std::runtime_error("OpenMP threads: " + std::to_string(actual_threads)
+                                     + ", expected " + std::to_string(P));
 #endif
         const auto program_start = std::chrono::steady_clock::now();
         auto result = solve(M, N, P, steps);
@@ -295,14 +302,15 @@ int main(int argc, char** argv) {
             result.initialization_seconds - result.solve_seconds;
         std::cout << "M N threads iterations restarts time_init time_solve "
                      "time_finish time_total time_apply time_dot time_restart "
-                     "time_step_update time_direction\n"
+                     "time_step_update time_direction time_alloc time_coeff time_copy\n"
                   << M << ' ' << N << ' ' << P << ' '
                   << result.iterations << ' ' << result.restarts << ' '
                   << std::setprecision(10) << result.initialization_seconds << ' '
                   << result.solve_seconds << ' ' << finish_seconds << ' '
                   << total_seconds << ' ' << apply_seconds << ' '
                   << dot_seconds << ' ' << restart_seconds << ' '
-                  << step_update_seconds << ' ' << direction_seconds << '\n';
+                  << step_update_seconds << ' ' << direction_seconds << ' '
+                  << alloc_seconds << ' ' << coeff_seconds << ' ' << copy_seconds << '\n';
         if (save_csv)
             std::cout << "Saved: " << filename << '\n';
         else

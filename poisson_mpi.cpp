@@ -1,4 +1,8 @@
 #include <mpi.h>
+#ifdef __linux__
+#include <sched.h>
+#include <cstdio>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -20,6 +24,8 @@ double dot_seconds = 0.0;
 double restart_seconds = 0.0;
 double step_update_seconds = 0.0;
 double direction_seconds = 0.0;
+double alloc_seconds = 0.0, coeff_seconds = 0.0, wait_seconds = 0.0;
+double copy_seconds = 0.0;
 
 struct Block { int i0, i1, j0, j1; };
 struct Border {
@@ -96,7 +102,9 @@ void exchange(Field& v, std::vector<Border>& border,
         MPI_Isend(e.down_send.data(), nx, MPI_DOUBLE, down, 2, MPI_COMM_WORLD, q+6);
         MPI_Isend(e.up_send.data(),   nx, MPI_DOUBLE, up,   3, MPI_COMM_WORLD, q+7);
     }
+    const double wait_start = MPI_Wtime();
     MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    wait_seconds += MPI_Wtime() - wait_start;
     communication_seconds += MPI_Wtime() - communication_start;
     for (std::size_t a = 0; a < v.size(); ++a) {
         const int nx = static_cast<int>(v[a].size()) - 2;
@@ -134,6 +142,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks, in
     const double area = hx * hy;
     const double cx = 1 / (hx*hx), cy = 1 / (hy*hy);
     const double h = std::max(hx, hy), epsilon = h*h;
+    const double alloc_start = MPI_Wtime();
     Field w;
     std::vector<Border> border;
     for (int b = rank; b < static_cast<int>(blocks.size()); b += P) {
@@ -145,7 +154,8 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks, in
     }
     Field d = w, B = w, r = w, z = w, p = w, Ap = w;
 
-    // Коэффициенты вычисляются только для собственных узлов.
+    const double coeff_start = MPI_Wtime();
+    alloc_seconds = coeff_start - alloc_start;
     for (std::size_t a = 0; a < w.size(); ++a) {
         const Block& block = blocks[rank + static_cast<int>(a)*P];
         for (int i = 1; i <= block.i1 - block.i0 + 1; ++i) {
@@ -167,6 +177,7 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks, in
         }
     }
 
+    coeff_seconds = MPI_Wtime() - coeff_start;
     const double initialization_local = MPI_Wtime() - initialization_start;
     double initialization_seconds = 0.0;
     MPI_Allreduce(&initialization_local, &initialization_seconds, 1,
@@ -197,7 +208,9 @@ Result solve(int M, int N, int rank, int P, const std::vector<Block>& blocks, in
         if (!(denominator > 0) || !(rho > 0))
             throw std::runtime_error("PCG: invalid search direction");
         const double alpha = rho / denominator;
+        const double copy_start = MPI_Wtime();
         const Field old_w = w;
+        copy_seconds += MPI_Wtime() - copy_start;
         double local[2] = {0, 0}, total[2] = {0, 0};
         const double step_start = MPI_Wtime();
         for (std::size_t b = 0; b < w.size(); ++b)
@@ -320,6 +333,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Grid is too large for integer indexing");
         if (P > (M - 1)*(N - 1))
             throw std::invalid_argument("Need processes <= number of unknowns");
+#ifdef __linux__
+        std::printf("rank=%d cpu=%d\n", rank, sched_getcpu());
+#endif
         const double program_start = MPI_Wtime();
         const double partition_start = MPI_Wtime();
         int px = 1, py = 1;
@@ -363,11 +379,14 @@ int main(int argc, char** argv) {
                       MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&direction_seconds, &max_direction_seconds, 1,
                       MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        const double local_times[] = {alloc_seconds, coeff_seconds, wait_seconds, copy_seconds};
+        double max_times[4];
+        MPI_Reduce(local_times, max_times, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
         if (rank == 0) {
             std::cout << "M N processes iterations restarts time_partition "
                          "time_init time_solve time_finish time_total time_mpi "
                          "time_apply time_dot time_restart time_step_update "
-                         "time_direction\n"
+                         "time_direction time_alloc time_coeff time_wait time_copy\n"
                       << M << ' ' << N << ' ' << P << ' '
                       << result.iterations << ' ' << result.restarts << ' '
                       << std::setprecision(10) << partition_seconds << ' '
@@ -376,7 +395,9 @@ int main(int argc, char** argv) {
                       << total_seconds << ' ' << max_communication_seconds << ' '
                       << max_apply_seconds << ' ' << max_dot_seconds << ' '
                       << max_restart_seconds << ' ' << max_step_update_seconds << ' '
-                      << max_direction_seconds << '\n';
+                      << max_direction_seconds;
+            for (double t : max_times) std::cout << ' ' << t;
+            std::cout << '\n';
             if (save_csv)
                 std::cout << "Saved: " << filename << '\n';
             else
